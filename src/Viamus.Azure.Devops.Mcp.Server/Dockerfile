@@ -1,13 +1,13 @@
 # See https://aka.ms/customizecontainer to learn how to customize your debug container
 
 # Base stage - ASP.NET runtime for web applications
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-preview AS base
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS base
 USER $APP_UID
 WORKDIR /app
 EXPOSE 8080
 
 # Build stage
-FROM mcr.microsoft.com/dotnet/sdk:10.0-preview AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0.302 AS build
 ARG BUILD_CONFIGURATION=Release
 WORKDIR /src
 COPY ["src/Viamus.Azure.Devops.Mcp.Core/Viamus.Azure.Devops.Mcp.Core.csproj", "src/Viamus.Azure.Devops.Mcp.Core/"]

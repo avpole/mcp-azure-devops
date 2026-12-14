@@ -45,14 +45,13 @@ public sealed class McpHostIntegrationTests
                 EnvironmentVariables = GetEnvironment(organizationUrl),
                 ShutdownTimeout = TimeSpan.FromSeconds(5)
             })
-            : new SseClientTransport(new SseClientTransportOptions
+            : new HttpClientTransport(new HttpClientTransportOptions
             {
-                Endpoint = GetAddress(httpHost!),
-                UseStreamableHttp = true,
+                Endpoint = GetMcpAddress(httpHost!),
                 ConnectionTimeout = TimeSpan.FromSeconds(10)
             });
 
-        await using var client = await McpClientFactory.CreateAsync(
+        await using var client = await McpClient.CreateAsync(
             clientTransport, cancellationToken: timeout.Token);
         var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
         var expectedTools = typeof(GitTools).Assembly.GetTypes()
@@ -96,7 +95,7 @@ public sealed class McpHostIntegrationTests
             new Dictionary<string, object?> { ["repositoryNameOrId"] = "" },
             cancellationToken: timeout.Token);
         Assert.True(invalid.IsError);
-        Assert.Contains("required", Assert.Single(invalid.Content).Text!, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("required", SingleText(invalid), StringComparison.OrdinalIgnoreCase);
 
         var unknownOrganization = await client.CallToolAsync("get_repositories",
             new Dictionary<string, object?> { ["project"] = "test-project", ["organization"] = "unconfigured" },
@@ -107,8 +106,8 @@ public sealed class McpHostIntegrationTests
             new Dictionary<string, object?> { ["project"] = "test-project" },
             cancellationToken: timeout.Token);
         AssertError(unauthorized, "UNEXPECTED_ERROR");
-        Assert.DoesNotContain("Basic authentication requires", Assert.Single(unauthorized.Content).Text!);
-        Assert.DoesNotContain(TestPat, Assert.Single(unauthorized.Content).Text!);
+        Assert.DoesNotContain("Basic authentication requires", SingleText(unauthorized));
+        Assert.DoesNotContain(TestPat, SingleText(unauthorized));
 
         var toolsAfterFailure = await client.ListToolsAsync(cancellationToken: timeout.Token);
         Assert.Equal(tools.Count, toolsAfterFailure.Count);
@@ -120,10 +119,9 @@ public sealed class McpHostIntegrationTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var service = new Mock<IAzureDevOpsService>(MockBehavior.Strict);
         await using var host = await StartHttpMcpServer("https://dev.azure.com/test", timeout.Token, service.Object);
-        await using var client = await McpClientFactory.CreateAsync(new SseClientTransport(new SseClientTransportOptions
+        await using var client = await McpClient.CreateAsync(new HttpClientTransport(new HttpClientTransportOptions
         {
-            Endpoint = GetAddress(host),
-            UseStreamableHttp = true
+            Endpoint = GetMcpAddress(host)
         }), cancellationToken: timeout.Token);
 
         const string commit = "0123456789abcdef0123456789abcdef01234567";
@@ -161,10 +159,9 @@ public sealed class McpHostIntegrationTests
                 AutoCompleteEnabled = false
             });
         await using var host = await StartHttpMcpServer("https://dev.azure.com/test", timeout.Token, service.Object);
-        await using var client = await McpClientFactory.CreateAsync(new SseClientTransport(new SseClientTransportOptions
+        await using var client = await McpClient.CreateAsync(new HttpClientTransport(new HttpClientTransportOptions
         {
-            Endpoint = GetAddress(host),
-            UseStreamableHttp = true
+            Endpoint = GetMcpAddress(host)
         }), cancellationToken: timeout.Token);
 
         var missingChoice = await client.CallToolAsync("set_pull_request_auto_complete",
@@ -183,7 +180,7 @@ public sealed class McpHostIntegrationTests
             cancellationToken: timeout.Token);
 
         Assert.False(response.IsError is true);
-        using var payload = JsonDocument.Parse(Assert.Single(response.Content).Text!);
+        using var payload = JsonDocument.Parse(SingleText(response));
         Assert.True(payload.RootElement.GetProperty("success").GetBoolean());
         Assert.False(payload.RootElement.GetProperty("pullRequest").GetProperty("autoCompleteEnabled").GetBoolean());
         service.Verify(value => value.SetPullRequestAutoCompleteAsync(
@@ -200,10 +197,9 @@ public sealed class McpHostIntegrationTests
                 "repo", 123, "Urgent rollback", null, null, null, It.IsAny<CancellationToken>()))
             .ThrowsAsync(new HttpRequestException("Azure DevOps denied the bypass permission", null, HttpStatusCode.Forbidden));
         await using var host = await StartHttpMcpServer("https://dev.azure.com/test", timeout.Token, service.Object);
-        await using var client = await McpClientFactory.CreateAsync(new SseClientTransport(new SseClientTransportOptions
+        await using var client = await McpClient.CreateAsync(new HttpClientTransport(new HttpClientTransportOptions
         {
-            Endpoint = GetAddress(host),
-            UseStreamableHttp = true
+            Endpoint = GetMcpAddress(host)
         }), cancellationToken: timeout.Token);
 
         const string tool = "complete_pull_request_with_policy_override";
@@ -227,17 +223,16 @@ public sealed class McpHostIntegrationTests
         service.Setup(value => value.GetRepositoriesAsync("test-project", It.IsAny<CancellationToken>()))
             .ThrowsAsync(new VssUnauthorizedException(TestPat + " upstream diagnostic"));
         await using var host = await StartHttpMcpServer("https://dev.azure.com/test", timeout.Token, service.Object);
-        await using var client = await McpClientFactory.CreateAsync(new SseClientTransport(new SseClientTransportOptions
+        await using var client = await McpClient.CreateAsync(new HttpClientTransport(new HttpClientTransportOptions
         {
-            Endpoint = GetAddress(host),
-            UseStreamableHttp = true
+            Endpoint = GetMcpAddress(host)
         }), cancellationToken: timeout.Token);
 
         var response = await client.CallToolAsync("get_repositories",
             new Dictionary<string, object?> { ["project"] = "test-project" },
             cancellationToken: timeout.Token);
         AssertError(response, "AZURE_DEVOPS_AUTHENTICATION_FAILED");
-        var text = Assert.Single(response.Content).Text!;
+        var text = SingleText(response);
         Assert.DoesNotContain(TestPat, text);
         Assert.Contains("PAT may be expired, revoked, or invalid", text);
         using var payload = JsonDocument.Parse(text);
@@ -282,13 +277,15 @@ public sealed class McpHostIntegrationTests
         }
     }
 
-    private static void AssertError(CallToolResponse response, string expectedCode)
+    private static void AssertError(CallToolResult response, string expectedCode)
     {
         Assert.True(response.IsError);
-        using var document = JsonDocument.Parse(Assert.Single(response.Content).Text!);
+        using var document = JsonDocument.Parse(SingleText(response));
         Assert.Equal(expectedCode, document.RootElement.GetProperty("errorCode").GetString());
         Assert.False(document.RootElement.GetProperty("retryable").GetBoolean());
     }
+
+    private static string SingleText(CallToolResult response) => ((TextContentBlock)Assert.Single(response.Content)).Text!;
 
     private static Dictionary<string, string?> GetEnvironment(string organizationUrl)
     {
@@ -347,11 +344,13 @@ public sealed class McpHostIntegrationTests
         if (service != null) builder.Services.AddSingleton(service);
         builder.Services.AddAzureDevOpsMcp(builder.Configuration).WithHttpTransport();
         var app = builder.Build();
-        app.MapMcp();
+        app.MapMcp("/mcp");
         await app.StartAsync(cancellationToken);
         return app;
     }
 
     private static Uri GetAddress(WebApplication app) => new(
         app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single());
+
+    private static Uri GetMcpAddress(WebApplication app) => new(GetAddress(app), "/mcp");
 }

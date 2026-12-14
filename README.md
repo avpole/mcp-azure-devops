@@ -526,17 +526,17 @@ openssl rand -base64 32
 
 **Without API Key authentication:**
 ```bash
-claude mcp add azure-devops --transport http http://localhost:5000
+claude mcp add azure-devops --transport http http://localhost:5000/mcp
 ```
 
 
 **With API Key authentication:**
 
 ```bash
-claude mcp add azure-devops --transport http http://localhost:5000 --header "X-API-Key: your-secret-api-key"
+claude mcp add azure-devops --transport http http://localhost:5000/mcp --header "X-API-Key: your-secret-api-key"
 ```
 
-> **Note**: Use port `5000` (HTTP) if running with .NET CLI, or `8080` (HTTP) if running with Docker locally. For production deployments, configure a reverse proxy with HTTPS.
+> **Note**: Use port `5000` (HTTP) if running with .NET CLI, or `8080` (HTTP) if running with Docker locally. The MCP endpoint is the `/mcp` path (Streamable HTTP, protocol `2025-11-25`). For production deployments, configure a reverse proxy with HTTPS.
 
 ## Usage Examples
 

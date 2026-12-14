@@ -1,7 +1,9 @@
 using System.Reflection;
 using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.Services.Common;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
@@ -29,10 +31,10 @@ public class AzureDevOpsErrorHandlingToolTests
         var tool = provider.GetServices<McpServerTool>().Single(value => value.ProtocolTool.Name == "get_work_item");
         var response = await tool.InvokeAsync(Request(provider, "get_work_item", new() { ["workItemId"] = JsonSerializer.SerializeToElement(123) }));
         Assert.True(response.IsError);
-        using var payload = JsonDocument.Parse(Assert.Single(response.Content).Text!);
+        using var payload = JsonDocument.Parse(SingleText(response));
         Assert.Equal("AZURE_DEVOPS_AUTHENTICATION_FAILED", payload.RootElement.GetProperty("errorCode").GetString());
         Assert.Equal(401, payload.RootElement.GetProperty("httpStatusCode").GetInt32());
-        Assert.DoesNotContain("PAT-secret", response.Content[0].Text);
+        Assert.DoesNotContain("PAT-secret", SingleText(response));
         Assert.DoesNotContain("PAT-secret", string.Join(" ", logger.Messages));
         Assert.All(logger.Exceptions, Assert.Null);
     }
@@ -47,7 +49,7 @@ public class AzureDevOpsErrorHandlingToolTests
         var tool = provider.GetServices<McpServerTool>().Single(value => value.ProtocolTool.Name == "get_work_item");
         var response = await tool.InvokeAsync(Request(provider, "get_work_item"));
         Assert.True(response.IsError);
-        Assert.Contains("INVALID_ARGUMENT", Assert.Single(response.Content).Text);
+        Assert.Contains("INVALID_ARGUMENT", SingleText(response));
     }
 
     [Fact]
@@ -86,7 +88,7 @@ public class AzureDevOpsErrorHandlingToolTests
         Assert.Equal(0, ConstructorFailureTools.ConstructionCount);
         var response = await tool.InvokeAsync(Request(provider, "constructor_failure"));
         Assert.True(response.IsError);
-        Assert.Contains("AZURE_DEVOPS_AUTHENTICATION_FAILED", Assert.Single(response.Content).Text);
+        Assert.Contains("AZURE_DEVOPS_AUTHENTICATION_FAILED", SingleText(response));
         Assert.Equal(1, ConstructorFailureTools.ConstructionCount);
     }
 
@@ -100,7 +102,7 @@ public class AzureDevOpsErrorHandlingToolTests
         using var provider = new ServiceCollection().BuildServiceProvider();
         var response = await tool.InvokeAsync(Request(provider, "legacy"));
         Assert.True(response.IsError);
-        Assert.Contains(code, Assert.Single(response.Content).Text);
+        Assert.Contains(code, SingleText(response));
     }
 
     [Fact]
@@ -110,8 +112,8 @@ public class AzureDevOpsErrorHandlingToolTests
         var tool = new AzureDevOpsErrorHandlingTool(McpServerTool.Create(() => result, new() { Name = "success" }));
         using var provider = new ServiceCollection().BuildServiceProvider();
         var response = await tool.InvokeAsync(Request(provider, "success"));
-        Assert.False(response.IsError);
-        Assert.Equal(result, Assert.Single(response.Content).Text);
+        Assert.False(response.IsError is true);
+        Assert.Equal(result, SingleText(response));
     }
 
     [Fact]
@@ -122,8 +124,8 @@ public class AzureDevOpsErrorHandlingToolTests
         using var provider = new ServiceCollection().BuildServiceProvider();
         var response = await tool.InvokeAsync(Request(provider, "unknown"));
         Assert.True(response.IsError);
-        Assert.Contains("UNEXPECTED_ERROR", Assert.Single(response.Content).Text);
-        Assert.DoesNotContain("PAT-secret", response.Content[0].Text);
+        Assert.Contains("UNEXPECTED_ERROR", SingleText(response));
+        Assert.DoesNotContain("PAT-secret", SingleText(response));
     }
 
     [Fact]
@@ -143,11 +145,29 @@ public class AzureDevOpsErrorHandlingToolTests
     }
 
     private static RequestContext<CallToolRequestParams> Request(IServiceProvider provider, string name,
-        Dictionary<string, JsonElement>? arguments = null) => new(new Mock<IMcpServer>().Object)
+        Dictionary<string, JsonElement>? arguments = null) => new(CreateServer(provider), new JsonRpcRequest { Method = "tools/call" })
         {
             Services = provider,
             Params = new CallToolRequestParams { Name = name, Arguments = arguments }
         };
+
+    // The SDK removed the public IMcpServer abstraction, so requests are anchored to a real
+    // McpServer instance running over an inert transport that never exchanges messages.
+    private static McpServer CreateServer(IServiceProvider provider) => McpServer.Create(
+        new NullTransport(),
+        new McpServerOptions { ServerInfo = new Implementation { Name = "unit-test", Version = "1.0" } },
+        NullLoggerFactory.Instance,
+        provider);
+
+    private static string SingleText(CallToolResult response) => ((TextContentBlock)Assert.Single(response.Content)).Text!;
+
+    private sealed class NullTransport : ITransport
+    {
+        public string? SessionId => null;
+        public ChannelReader<JsonRpcMessage> MessageReader { get; } = Channel.CreateUnbounded<JsonRpcMessage>().Reader;
+        public Task SendMessageAsync(JsonRpcMessage message, CancellationToken cancellationToken) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
 
     public sealed class ConstructorFailureTools
     {

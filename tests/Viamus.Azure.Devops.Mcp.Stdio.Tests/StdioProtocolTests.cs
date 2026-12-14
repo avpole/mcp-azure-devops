@@ -42,9 +42,10 @@ public sealed class StdioProtocolTests
         try
         {
             process.StandardInput.AutoFlush = true;
-            await process.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"raw-protocol-test","version":"1.0.0"}}}""");
+            await process.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"raw-protocol-test","version":"1.0.0"}}}""");
             var initializeResponse = await initialized.Task.WaitAsync(timeout.Token);
-            Assert.True(initializeResponse.TryGetProperty("result", out _));
+            Assert.True(initializeResponse.TryGetProperty("result", out var initializeResult));
+            Assert.Equal("2025-11-25", initializeResult.GetProperty("protocolVersion").GetString());
 
             await process.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
             await process.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""");
@@ -97,6 +98,77 @@ public sealed class StdioProtocolTests
             {
                 initialized.TrySetException(exception);
                 toolList.TrySetException(exception);
+                throw;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Host_NegotiatesUnknownProtocolVersion_ByReportingSupportedVersions()
+    {
+        // SDK 2.4.1 speaks up to protocol 2025-11-25. A client asking for a newer draft
+        // must get a JSON-RPC error listing the supported versions instead of a silent hang.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var startInfo = new ProcessStartInfo("dotnet")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = Path.GetTempPath()
+        };
+        startInfo.ArgumentList.Add(GetStdioAssemblyPath());
+        foreach (var name in startInfo.Environment.Keys.ToArray())
+        {
+            if (name.StartsWith("AzureDevOps__", StringComparison.OrdinalIgnoreCase))
+                startInfo.Environment.Remove(name);
+        }
+        startInfo.Environment["AzureDevOps__OrganizationUrl"] = "http://127.0.0.1:1/unused";
+        startInfo.Environment["AzureDevOps__PersonalAccessToken"] = "negotiation-test-secret";
+
+        using var process = Process.Start(startInfo)!;
+        var responseReceived = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stdoutTask = ReadUntilResponse();
+        try
+        {
+            process.StandardInput.AutoFlush = true;
+            await process.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"raw-protocol-test","version":"1.0.0"}}}""");
+            var response = await responseReceived.Task.WaitAsync(timeout.Token);
+            Assert.True(response.TryGetProperty("error", out var error),
+                $"Expected a JSON-RPC error for an unsupported protocol version, got: {response}");
+            Assert.Contains("2025-11-25", error.GetRawText());
+
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(timeout.Token);
+            await stdoutTask;
+            Assert.Equal(0, process.ExitCode);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync(CancellationToken.None);
+            }
+        }
+
+        async Task ReadUntilResponse()
+        {
+            try
+            {
+                while (await process.StandardOutput.ReadLineAsync(timeout.Token) is { } line)
+                {
+                    using var document = JsonDocument.Parse(line);
+                    var message = document.RootElement;
+                    if (message.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number && id.GetInt32() == 1)
+                        responseReceived.TrySetResult(message.Clone());
+                }
+                responseReceived.TrySetException(new InvalidOperationException("STDIO ended before initialize responded."));
+            }
+            catch (Exception exception)
+            {
+                responseReceived.TrySetException(exception);
                 throw;
             }
         }

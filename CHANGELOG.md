@@ -13,6 +13,12 @@ All notable changes to this project are documented in this file.
 - Local HTTP and STDIO protocol integration tests, including a simulated Azure DevOps authentication failure over HTTP, safe handling of unsupported insecure Basic authentication, and continued tool discovery after failures.
 - A STDIO configuration and error recovery guide, covering both transports, multiple organizations, PAT replacement, and protocol diagnostics.
 
+### Changed
+
+- Upgraded the MCP C# SDK from `ModelContextProtocol 0.2.0-preview.1` to `2.4.1` (`ModelContextProtocol.AspNetCore 2.4.1`). The server now negotiates protocol version `2025-11-25` instead of the legacy `2024-11-05`, which lets MCP clients pool and share one connection across workspaces. The Streamable HTTP endpoint remains `POST /mcp` (now mapped explicitly) and stateless, with the same `X-API-Key` gate; STDIO behavior is unchanged.
+- Docker images build on the GA `dotnet/sdk:10.0.302` and `dotnet/aspnet:10.0.16` base images instead of `10.0-preview`.
+- Merged `viamus/mcp-azure-devops` upstream through PR #23, adding `set_pull_request_auto_complete`, `complete_pull_request_with_policy_override`, git history tools (`get_refs`, `get_commits`, `get_commit`, `get_commit_diff`, `get_file_at_version`), and policy tools (`get_policy_configurations`, `get_pull_request_policy_evaluations`). Both hosts now expose 60 tools.
+
 ### Fixed
 
 - Azure DevOps SDK clients are created only when needed, so invalid or expired PATs no longer block MCP initialization and tool discovery.

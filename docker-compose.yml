@@ -1,5 +1,6 @@
 services:
   mcp-azure-devops:
+    image: ado-mcp:mcp-2.4.1
     build:
       context: .
       dockerfile: src/Viamus.Azure.Devops.Mcp.Server/Dockerfile
