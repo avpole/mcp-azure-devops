@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Reflection;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
@@ -13,6 +14,7 @@ using Moq;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 using Viamus.Azure.Devops.Mcp.Core;
+using Viamus.Azure.Devops.Mcp.Server.Models;
 using Viamus.Azure.Devops.Mcp.Server.Services;
 using Viamus.Azure.Devops.Mcp.Server.Tools;
 
@@ -61,6 +63,34 @@ public sealed class McpHostIntegrationTests
             .OrderBy(name => name)
             .ToArray();
         Assert.Equal(expectedTools, tools.Select(tool => tool.Name).OrderBy(name => name).ToArray());
+        var autoComplete = Assert.Single(tools, tool => tool.Name == "set_pull_request_auto_complete");
+        Assert.Contains("enabled", autoComplete.JsonSchema.GetProperty("required")
+            .EnumerateArray().Select(parameter => parameter.GetString()));
+        Assert.Equal("boolean", autoComplete.JsonSchema.GetProperty("properties")
+            .GetProperty("enabled").GetProperty("type").GetString());
+        var policyOverride = Assert.Single(tools, tool => tool.Name == "complete_pull_request_with_policy_override");
+        Assert.False(policyOverride.ProtocolTool.Annotations?.ReadOnlyHint);
+        Assert.True(policyOverride.ProtocolTool.Annotations?.DestructiveHint);
+        Assert.Equal(new[] { "bypassReason", "pullRequestId", "repositoryNameOrId" }, policyOverride.JsonSchema
+            .GetProperty("required").EnumerateArray().Select(parameter => parameter.GetString()).OrderBy(name => name));
+        (string Name, string[] Required)[] readOnlyContracts =
+        [
+            ("get_refs", ["repositoryNameOrId"]),
+            ("get_commits", ["repositoryNameOrId", "version"]),
+            ("get_commit", ["repositoryNameOrId", "commitId"]),
+            ("get_commit_diff", ["repositoryNameOrId", "baseVersion", "targetVersion"]),
+            ("get_file_at_version", ["repositoryNameOrId", "filePath", "version"]),
+            ("get_policy_configurations", ["repositoryNameOrId", "refName"]),
+            ("get_pull_request_policy_evaluations", ["repositoryNameOrId", "pullRequestId"])
+        ];
+        foreach (var contract in readOnlyContracts)
+        {
+            var tool = Assert.Single(tools, tool => tool.Name == contract.Name);
+            Assert.True(tool.ProtocolTool.Annotations?.ReadOnlyHint);
+            Assert.Equal(contract.Required.OrderBy(name => name), tool.JsonSchema.GetProperty("required")
+                .EnumerateArray().Select(parameter => parameter.GetString()).OrderBy(name => name));
+            Assert.True(tool.JsonSchema.GetProperty("properties").TryGetProperty("organization", out _));
+        }
 
         var invalid = await client.CallToolAsync("get_repository",
             new Dictionary<string, object?> { ["repositoryNameOrId"] = "" },
@@ -82,6 +112,111 @@ public sealed class McpHostIntegrationTests
 
         var toolsAfterFailure = await client.ListToolsAsync(cancellationToken: timeout.Token);
         Assert.Equal(tools.Count, toolsAfterFailure.Count);
+    }
+
+    [Fact]
+    public async Task Http_ReadOnlyGitAndPolicyTools_RejectInvalidInputsWithoutCallingService()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var service = new Mock<IAzureDevOpsService>(MockBehavior.Strict);
+        await using var host = await StartHttpMcpServer("https://dev.azure.com/test", timeout.Token, service.Object);
+        await using var client = await McpClientFactory.CreateAsync(new SseClientTransport(new SseClientTransportOptions
+        {
+            Endpoint = GetAddress(host),
+            UseStreamableHttp = true
+        }), cancellationToken: timeout.Token);
+
+        const string commit = "0123456789abcdef0123456789abcdef01234567";
+        (string Name, Dictionary<string, object?> Arguments)[] invalidRequests =
+        [
+            ("get_refs", new() { ["repositoryNameOrId"] = "" }),
+            ("get_commits", new() { ["repositoryNameOrId"] = "repo", ["version"] = "main", ["versionType"] = "1" }),
+            ("get_commit", new() { ["repositoryNameOrId"] = "repo", ["commitId"] = "short-sha" }),
+            ("get_commit_diff", new() { ["repositoryNameOrId"] = "repo", ["baseVersion"] = commit, ["targetVersion"] = "" }),
+            ("get_file_at_version", new() { ["repositoryNameOrId"] = "repo", ["filePath"] = "", ["version"] = commit }),
+            ("get_policy_configurations", new() { ["repositoryNameOrId"] = "repo", ["refName"] = "main" }),
+            ("get_pull_request_policy_evaluations", new() { ["repositoryNameOrId"] = "repo", ["pullRequestId"] = 0 })
+        ];
+        foreach (var request in invalidRequests)
+        {
+            var response = await client.CallToolAsync(request.Name, request.Arguments, cancellationToken: timeout.Token);
+
+            AssertError(response, "INVALID_ARGUMENT");
+        }
+
+        service.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task Http_AutoComplete_RequiresExplicitChoice_AndCanDisable()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var service = new Mock<IAzureDevOpsService>();
+        service.Setup(value => value.SetPullRequestAutoCompleteAsync(
+                "repo", 123, false, null, null, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PullRequestDto
+            {
+                PullRequestId = 123,
+                Status = "Active",
+                AutoCompleteEnabled = false
+            });
+        await using var host = await StartHttpMcpServer("https://dev.azure.com/test", timeout.Token, service.Object);
+        await using var client = await McpClientFactory.CreateAsync(new SseClientTransport(new SseClientTransportOptions
+        {
+            Endpoint = GetAddress(host),
+            UseStreamableHttp = true
+        }), cancellationToken: timeout.Token);
+
+        var missingChoice = await client.CallToolAsync("set_pull_request_auto_complete",
+            new Dictionary<string, object?> { ["repositoryNameOrId"] = "repo", ["pullRequestId"] = 123 },
+            cancellationToken: timeout.Token);
+        Assert.True(missingChoice.IsError);
+        service.VerifyNoOtherCalls();
+
+        var response = await client.CallToolAsync("set_pull_request_auto_complete",
+            new Dictionary<string, object?>
+            {
+                ["repositoryNameOrId"] = "repo",
+                ["pullRequestId"] = 123,
+                ["enabled"] = false
+            },
+            cancellationToken: timeout.Token);
+
+        Assert.False(response.IsError is true);
+        using var payload = JsonDocument.Parse(Assert.Single(response.Content).Text!);
+        Assert.True(payload.RootElement.GetProperty("success").GetBoolean());
+        Assert.False(payload.RootElement.GetProperty("pullRequest").GetProperty("autoCompleteEnabled").GetBoolean());
+        service.Verify(value => value.SetPullRequestAutoCompleteAsync(
+            "repo", 123, false, null, null, null, It.IsAny<CancellationToken>()), Times.Once);
+        service.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task Http_PolicyOverride_RequiresReasonAndReportsAzureDevOpsPermissionDenial()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var service = new Mock<IAzureDevOpsService>(MockBehavior.Strict);
+        service.Setup(value => value.CompletePullRequestWithPolicyOverrideAsync(
+                "repo", 123, "Urgent rollback", null, null, null, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("Azure DevOps denied the bypass permission", null, HttpStatusCode.Forbidden));
+        await using var host = await StartHttpMcpServer("https://dev.azure.com/test", timeout.Token, service.Object);
+        await using var client = await McpClientFactory.CreateAsync(new SseClientTransport(new SseClientTransportOptions
+        {
+            Endpoint = GetAddress(host),
+            UseStreamableHttp = true
+        }), cancellationToken: timeout.Token);
+
+        const string tool = "complete_pull_request_with_policy_override";
+        var arguments = new Dictionary<string, object?> { ["repositoryNameOrId"] = "repo", ["pullRequestId"] = 123 };
+        var missingReason = await client.CallToolAsync(tool, arguments, cancellationToken: timeout.Token);
+        AssertError(missingReason, "INVALID_ARGUMENT");
+        service.VerifyNoOtherCalls();
+
+        arguments["bypassReason"] = "Urgent rollback";
+        var forbidden = await client.CallToolAsync(tool, arguments, cancellationToken: timeout.Token);
+        AssertError(forbidden, "AZURE_DEVOPS_FORBIDDEN");
+        service.VerifyAll();
+        service.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -201,7 +336,6 @@ public sealed class McpHostIntegrationTests
     {
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Configuration.Sources.Clear();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
@@ -209,6 +343,7 @@ public sealed class McpHostIntegrationTests
             ["AzureDevOps:PersonalAccessToken"] = TestPat,
             ["AzureDevOps:DefaultProject"] = "test-project"
         });
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
         if (service != null) builder.Services.AddSingleton(service);
         builder.Services.AddAzureDevOpsMcp(builder.Configuration).WithHttpTransport();
         var app = builder.Build();

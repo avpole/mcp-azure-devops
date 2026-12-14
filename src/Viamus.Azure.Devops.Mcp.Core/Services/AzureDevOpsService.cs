@@ -18,7 +18,7 @@ namespace Viamus.Azure.Devops.Mcp.Server.Services;
 /// <summary>
 /// Implementation of Azure DevOps service for work item operations.
 /// </summary>
-public sealed class AzureDevOpsService : IAzureDevOpsService, IDisposable
+public sealed partial class AzureDevOpsService : IAzureDevOpsService, IDisposable
 {
     private readonly AzureDevOpsOptions _options;
     private readonly ILogger<AzureDevOpsService> _logger;
@@ -2399,6 +2399,190 @@ public sealed class AzureDevOpsService : IAzureDevOpsService, IDisposable
         }
     }
 
+    public async Task<PullRequestDto> SetPullRequestAutoCompleteAsync(
+        string repositoryNameOrId,
+        int pullRequestId,
+        bool enabled,
+        string? mergeStrategy = null,
+        bool? deleteSourceBranch = null,
+        string? project = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(repositoryNameOrId);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pullRequestId);
+
+        var strategy = ParseMergeStrategy(mergeStrategy);
+        if (!enabled && (mergeStrategy is not null || deleteSourceBranch.HasValue))
+        {
+            throw new ArgumentException("Completion options can only be provided when enabling auto-complete.");
+        }
+
+        try
+        {
+            var context = GetOrganizationContext();
+            var projectName = project ?? context.DefaultProject;
+            var gitClient = await context.Connection.GetClientAsync<GitHttpClient>(cancellationToken);
+            var current = await gitClient.GetPullRequestAsync(
+                project: projectName,
+                repositoryId: repositoryNameOrId,
+                pullRequestId: pullRequestId,
+                cancellationToken: cancellationToken);
+
+            if (enabled && (current.Status != PullRequestStatus.Active || current.IsDraft == true))
+            {
+                throw new ArgumentException("Auto-complete can only be enabled for an active, non-draft pull request.");
+            }
+
+            var authenticatedIdentityId = Guid.Empty;
+            if (enabled)
+            {
+                await context.Connection.ConnectAsync(cancellationToken);
+                authenticatedIdentityId = context.Connection.AuthenticatedIdentity?.Id ?? Guid.Empty;
+                if (authenticatedIdentityId == Guid.Empty)
+                {
+                    throw new InvalidOperationException("Unable to resolve the authenticated Azure DevOps identity.");
+                }
+            }
+
+            var update = CreateAutoCompleteUpdate(current, enabled, authenticatedIdentityId, strategy, deleteSourceBranch);
+            var result = await gitClient.UpdatePullRequestAsync(
+                gitPullRequestToUpdate: update,
+                project: projectName,
+                repositoryId: repositoryNameOrId,
+                pullRequestId: pullRequestId,
+                userState: null,
+                cancellationToken: cancellationToken);
+
+            return MapToPullRequestDto(result);
+        }
+        catch (Exception ex)
+        {
+            LogOperationError(ex,
+                "Error setting auto-complete for pull request {PullRequestId} in repository {Repository}",
+                pullRequestId,
+                repositoryNameOrId);
+            throw;
+        }
+    }
+
+    public async Task<PullRequestDto> CompletePullRequestWithPolicyOverrideAsync(
+        string repositoryNameOrId,
+        int pullRequestId,
+        string bypassReason,
+        string? mergeStrategy = null,
+        bool? deleteSourceBranch = null,
+        string? project = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(repositoryNameOrId);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pullRequestId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(bypassReason);
+
+        var strategy = ParseMergeStrategy(mergeStrategy);
+
+        try
+        {
+            var context = GetOrganizationContext();
+            var projectName = project ?? context.DefaultProject;
+            var gitClient = await context.Connection.GetClientAsync<GitHttpClient>(cancellationToken);
+            var current = await gitClient.GetPullRequestAsync(
+                project: projectName,
+                repositoryId: repositoryNameOrId,
+                pullRequestId: pullRequestId,
+                cancellationToken: cancellationToken);
+
+            if (current.Status != PullRequestStatus.Active || current.IsDraft == true)
+            {
+                throw new ArgumentException("Policy override requires an active, non-draft pull request.");
+            }
+
+            var sourceCommitId = current.LastMergeSourceCommit?.CommitId;
+            if (string.IsNullOrWhiteSpace(sourceCommitId))
+            {
+                throw new ArgumentException("The pull request has no source commit to complete.");
+            }
+
+            var existing = current.CompletionOptions;
+            var update = new GitPullRequest
+            {
+                Status = PullRequestStatus.Completed,
+                LastMergeSourceCommit = new GitCommitRef { CommitId = sourceCommitId },
+                CompletionOptions = new GitPullRequestCompletionOptions
+                {
+                    BypassPolicy = true,
+                    BypassReason = bypassReason.Trim(),
+                    MergeStrategy = strategy ?? existing?.MergeStrategy
+                        ?? (existing?.SquashMerge == true ? GitPullRequestMergeStrategy.Squash : GitPullRequestMergeStrategy.NoFastForward),
+                    DeleteSourceBranch = deleteSourceBranch ?? false
+                }
+            };
+
+            var result = await gitClient.UpdatePullRequestAsync(
+                gitPullRequestToUpdate: update,
+                project: projectName,
+                repositoryId: repositoryNameOrId,
+                pullRequestId: pullRequestId,
+                userState: null,
+                cancellationToken: cancellationToken);
+
+            return MapToPullRequestDto(result);
+        }
+        catch (Exception ex)
+        {
+            LogOperationError(ex,
+                "Error completing pull request {PullRequestId} with policy override in repository {Repository}",
+                pullRequestId,
+                repositoryNameOrId);
+            throw;
+        }
+    }
+
+    private static GitPullRequestMergeStrategy? ParseMergeStrategy(string? mergeStrategy)
+    {
+        if (mergeStrategy is null)
+            return null;
+
+        return mergeStrategy.Trim().ToLowerInvariant() switch
+        {
+            "nofastforward" => GitPullRequestMergeStrategy.NoFastForward,
+            "squash" => GitPullRequestMergeStrategy.Squash,
+            "rebase" => GitPullRequestMergeStrategy.Rebase,
+            "rebasemerge" => GitPullRequestMergeStrategy.RebaseMerge,
+            _ => throw new ArgumentException("Unsupported merge strategy. Use NoFastForward, Squash, Rebase, or RebaseMerge.", nameof(mergeStrategy))
+        };
+    }
+
+    private static GitPullRequest CreateAutoCompleteUpdate(
+        GitPullRequest current,
+        bool enabled,
+        Guid authenticatedIdentityId,
+        GitPullRequestMergeStrategy? mergeStrategy,
+        bool? deleteSourceBranch)
+    {
+        var update = new GitPullRequest
+        {
+            // Azure DevOps clears auto-complete when the identity is the empty GUID.
+            AutoCompleteSetBy = new IdentityRef { Id = (enabled ? authenticatedIdentityId : Guid.Empty).ToString() }
+        };
+
+        if (enabled)
+        {
+            var existing = current.CompletionOptions;
+            update.CompletionOptions = new GitPullRequestCompletionOptions
+            {
+                MergeStrategy = mergeStrategy ?? existing?.MergeStrategy
+                    ?? (existing?.SquashMerge == true ? GitPullRequestMergeStrategy.Squash : GitPullRequestMergeStrategy.NoFastForward),
+                DeleteSourceBranch = deleteSourceBranch ?? existing?.DeleteSourceBranch ?? false,
+                MergeCommitMessage = existing?.MergeCommitMessage,
+                TransitionWorkItems = existing?.TransitionWorkItems ?? false,
+                AutoCompleteIgnoreConfigIds = existing?.AutoCompleteIgnoreConfigIds,
+                BypassPolicy = false
+            };
+        }
+
+        return update;
+    }
+
     private static PullRequestStatus? ParsePullRequestStatus(string? status)
     {
         if (string.IsNullOrEmpty(status))
@@ -2437,12 +2621,21 @@ public sealed class AzureDevOpsService : IAzureDevOpsService, IDisposable
             Description = pr.Description,
             SourceBranch = pr.SourceRefName,
             TargetBranch = pr.TargetRefName,
+            LastMergeSourceCommitId = pr.LastMergeSourceCommit?.CommitId,
+            LastMergeTargetCommitId = pr.LastMergeTargetCommit?.CommitId,
+            LastMergeCommitId = pr.LastMergeCommit?.CommitId,
             Status = pr.Status.ToString(),
             CreatedBy = pr.CreatedBy?.DisplayName,
             CreationDate = pr.CreationDate,
             ClosedDate = pr.ClosedDate,
             MergeStatus = pr.MergeStatus.ToString(),
             IsDraft = pr.IsDraft ?? false,
+            AutoCompleteEnabled = Guid.TryParse(pr.AutoCompleteSetBy?.Id, out var autoCompleteIdentityId)
+                && autoCompleteIdentityId != Guid.Empty,
+            AutoCompleteSetBy = pr.AutoCompleteSetBy?.DisplayName,
+            AutoCompleteSetById = pr.AutoCompleteSetBy?.Id,
+            MergeStrategy = pr.CompletionOptions?.MergeStrategy?.ToString(),
+            DeleteSourceBranch = pr.CompletionOptions?.DeleteSourceBranch,
             RepositoryName = pr.Repository?.Name,
             RepositoryId = pr.Repository?.Id.ToString(),
             ProjectName = pr.Repository?.ProjectReference?.Name,

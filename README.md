@@ -140,7 +140,7 @@ This project implements an MCP server that exposes tools for querying and managi
 
 ## Available Tools
 
-Both hosts expose the same 51 tools. All tools accept an optional `organization` selector; see [Multiple Organizations / PATs](#multiple-organizations--pats).
+Both hosts expose the same 60 tools. All tools accept an optional `organization` selector; see [Multiple Organizations / PATs](#multiple-organizations--pats).
 
 ### Project Tools
 
@@ -183,6 +183,19 @@ Both hosts expose the same 51 tools. All tools accept an optional `organization`
 | `get_repository_items` | Browses files and folders at a specific path in a repository |
 | `get_file_content` | Gets the content of a specific file in a repository |
 | `search_repository_files` | Searches for files by path pattern in a repository |
+| `get_refs` | Pages through repository refs, including lightweight and annotated tags with peeled commit IDs |
+| `get_commits` | Pages through commit history at a branch, tag, or commit |
+| `get_commit` | Gets one commit by SHA, including its parents and author/committer metadata |
+| `get_commit_diff` | Pages through changed files between branch, tag, or commit revisions and returns resolved commit IDs |
+| `get_file_at_version` | Reads a file at an explicit branch, tag, or commit revision |
+
+#### Tags, commits, and revision comparisons
+
+These queries are read-only. `get_refs` defaults to `filter: "tags/"`; use `"heads/"` for branches or an empty filter for all refs. Follow each returned `continuationToken` until `hasMore` is false. Annotated tags include their peeled object ID so clients can resolve the referenced commit rather than treating the tag object as a commit. See the [Azure DevOps refs API](https://learn.microsoft.com/en-us/rest/api/azure/devops/git/refs/list?view=azure-devops-rest-7.1).
+
+`get_commits` accepts a required `version` and a `versionType` of `branch`, `tag`, or `commit`. For subsequent pages, use the returned resolved commit ID with `versionType: "commit"`, following `nextSkip`, to keep the history pinned if a branch moves.
+
+`get_commit_diff` compares required `baseVersion` and `targetVersion`, each with an explicit version type (default `commit`). Its response contains changed-file metadata, resolved base/target commit IDs, and pagination/completeness information. Follow every page before treating a comparison as complete. To review text changes, use `get_file_at_version` for each path at the returned immutable commits; use the original path for the base side of a rename. The diff response is a changed-file listing, not a unified text patch. `diffCommonCommit: true` compares from the merge base, so read old text at `commonCommit`; otherwise read it at `baseCommit`. See the [Azure DevOps diff API](https://learn.microsoft.com/en-us/rest/api/azure/devops/git/diffs/get?view=azure-devops-rest-7.1).
 
 ### Pull Request Tools
 
@@ -199,6 +212,59 @@ Both hosts expose the same 51 tools. All tools accept an optional `organization`
 | `query_pull_requests` | Advanced query with multiple combined filters |
 | `create_pull_request` | Creates a new pull request with title, description, source/target branches, draft flag, reviewers, and linked work items |
 | `update_pull_request` | Updates an existing pull request title, description, target branch, status, or draft flag |
+| `set_pull_request_auto_complete` | Explicitly enables or disables auto-complete, with optional merge strategy and source branch deletion |
+| `complete_pull_request_with_policy_override` | Requests immediate completion of an active PR with branch policy override and a recorded reason |
+| `get_policy_configurations` | Pages through effective policies for an exact repository and target branch, including inherited rules |
+| `get_pull_request_policy_evaluations` | Pages through policy evaluation statuses and configurations for an existing PR |
+
+#### Approval policy evidence
+
+Call `get_policy_configurations` with the repository name/ID and a fully qualified target `refName`, such as `refs/heads/develop`. The server resolves the repository ID and queries Azure DevOps with both repository and branch scope, so applicable project and hierarchical policies are included. Follow every `continuationToken` before drawing conclusions. Responses preserve policy type, revision, enabled/blocking/deleted flags, raw `settings` and `settings.scope`, and the observation timestamp. See the [effective policy configurations API](https://learn.microsoft.com/en-us/rest/api/azure/devops/git/policy-configurations/get?view=azure-devops-rest-7.1).
+
+For a specific PR, `get_pull_request_policy_evaluations` returns evaluation statuses and their policy configurations. Follow `nextSkip` while `hasMore` is true. Current reviewer votes or an enabled auto-complete flag do not establish that an approval policy is required; inspect the effective policy's enabled/blocking flags and settings, including `minimumApproverCount` and `creatorVoteCounts`.
+
+PR responses also expose `lastMergeSourceCommitId`, `lastMergeTargetCommitId`, and `lastMergeCommitId`. These identify the last merge calculation's snapshot; query branch refs again when current branch heads are needed. The new queries do not create branches/commits, change policy settings, or approve PRs.
+
+#### Pull request auto-complete
+
+Use `set_pull_request_auto_complete` only when the user requests automatic completion. The required `enabled` argument makes the choice explicit. To enable it on a newly created PR, call `create_pull_request`, then pass the returned PR ID to this tool:
+
+```json
+{
+  "repositoryNameOrId": "my-repo",
+  "pullRequestId": 123,
+  "enabled": true,
+  "mergeStrategy": "squash",
+  "deleteSourceBranch": true,
+  "project": "my-project",
+  "organization": "primary"
+}
+```
+
+The tool uses the authenticated identity for the selected organization. Azure DevOps waits for required approvals and branch policies before completing the PR; policies are never bypassed. Enabling requires an active PR that is ready for review. See [Microsoft's auto-complete documentation](https://learn.microsoft.com/en-us/azure/devops/repos/git/complete-pull-requests?view=azure-devops#set-a-pull-request-to-autocomplete).
+
+`mergeStrategy` accepts `noFastForward`, `squash`, `rebase`, or `rebaseMerge` (case-insensitive). Omit it to keep the existing strategy, defaulting to `noFastForward` when none is configured. Omit `deleteSourceBranch` to keep its existing value. The `project` and `organization` arguments follow the usual configured defaults.
+
+To cancel auto-complete, pass `"enabled": false` and omit the merge and deletion options. PR responses expose `autoCompleteEnabled`, `autoCompleteSetBy`, `autoCompleteSetById`, `mergeStrategy`, and `deleteSourceBranch` so clients can verify the resulting state and options. Other PR tools do not enable auto-complete implicitly.
+
+#### Pull request completion with policy override
+
+Call `complete_pull_request_with_policy_override` when the user explicitly requests a merge with branch policy override and provides a reason. The PR must be active and ready for review. Azure DevOps records the reason and enforces the **Bypass policies when completing pull requests** permission for the identity configured for the selected organization. Use a PAT with Code (Read & Write). [Azure DevOps permissions](https://learn.microsoft.com/en-us/azure/devops/repos/git/branch-permissions?view=azure-devops)
+
+```json
+{
+  "repositoryNameOrId": "my-repo",
+  "pullRequestId": 123,
+  "bypassReason": "Approved incident remediation under INC-12345",
+  "mergeStrategy": "squash",
+  "project": "my-project",
+  "organization": "primary"
+}
+```
+
+The tool uses the PR's last calculated source commit for the completion request. `mergeStrategy` accepts `noFastForward`, `squash`, `rebase`, or `rebaseMerge`. Omitting it uses the saved strategy or defaults to `noFastForward`. The source branch is retained unless `deleteSourceBranch` is `true`.
+
+`completed` reflects the status Azure DevOps returned. If it is `false`, inspect `pullRequest.status` and `pullRequest.mergeStatus`, and use `get_pull_request` to check the final result. [Azure DevOps PR update API](https://learn.microsoft.com/en-us/rest/api/azure/devops/git/pull-requests/update?view=azure-devops-rest-7.1)
 
 ### Wiki Tools
 
